@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
-from typing import BinaryIO, List, Optional, Set, Tuple, Union
+from typing import BinaryIO, List, Optional, Tuple, Union
+
+import httpx
 
 from ... import api as _root_api
 from ... import client as _client
 from ... import types
 from . import api
-from ._base import _BaseTranscriber, check_config, is_url
+from ._base import _BaseTranscriber, _wrap_transport_error, check_config, is_url
 from .transcript import Transcript
 from .transcript_group import TranscriptGroup
 
@@ -132,7 +134,10 @@ class _TranscriberImpl(_BaseTranscriber):
     ) -> Union[TranscriptGroup, Tuple[TranscriptGroup, List[types.AssemblyAIError]]]:
         config = self._resolve_config(config)
 
-        future_transcripts: Set[concurrent.futures.Future[Transcript]] = set()
+        # A list, not a set: the futures are read back in submission order so
+        # the group keeps the order of `data`, whatever order the workers
+        # happen to finish in.
+        future_transcripts: List[concurrent.futures.Future[Transcript]] = []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as executor:
             for d in data:
@@ -143,20 +148,26 @@ class _TranscriberImpl(_BaseTranscriber):
                     poll=False,
                 )
 
-                future_transcripts.add(transcript_future)
+                future_transcripts.append(transcript_future)
 
-        finished_futures, _ = concurrent.futures.wait(future_transcripts)
+        concurrent.futures.wait(future_transcripts)
 
         transcript_group = TranscriptGroup(
             client=self._client,
         )
         failures: List[types.AssemblyAIError] = []
 
-        for future in finished_futures:
+        for index, future in enumerate(future_transcripts):
             try:
                 transcript_group.add_transcript(future.result())
             except types.TranscriptError as e:
                 failures.append(e)
+            except httpx.HTTPError as e:
+                failures.append(
+                    _wrap_transport_error(
+                        f"failed to submit transcription for item {index}", e
+                    )
+                )
 
         if poll is True and return_failures is True:
             res = transcript_group.wait_for_completion(return_failures=return_failures)

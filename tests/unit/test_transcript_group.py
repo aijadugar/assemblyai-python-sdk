@@ -1,3 +1,4 @@
+import re
 import threading
 import time
 import uuid
@@ -8,6 +9,42 @@ from pytest_httpx import HTTPXMock
 import assemblyai as aai
 from assemblyai.api import ENDPOINT_TRANSCRIPT
 from tests.unit import factories
+
+
+def _mock_completed_transcripts(
+    httpx_mock: HTTPXMock,
+    transcript_ids,
+    delays,
+):
+    """
+    Answers each transcript id from its own completed response, after
+    `delays[index]` seconds.
+
+    Responses are keyed on the id in the request URL rather than on arrival
+    order, so concurrent pollers cannot swap transcripts.
+    """
+
+    responses = {}
+    for transcript_id in transcript_ids:
+        response = factories.generate_dict_factory(
+            factories.TranscriptCompletedResponseFactory
+        )()
+        response["id"] = transcript_id
+        responses[transcript_id] = response
+
+    def retrieve_transcript(request: httpx.Request) -> httpx.Response:
+        transcript_id = request.url.path.rsplit("/", 1)[-1]
+        time.sleep(delays[transcript_ids.index(transcript_id)])
+
+        return httpx.Response(httpx.codes.OK, json=responses[transcript_id])
+
+    transcript_url = f"{aai.settings.base_url}{ENDPOINT_TRANSCRIPT}"
+    httpx_mock.add_callback(
+        retrieve_transcript,
+        url=re.compile(rf"{re.escape(transcript_url)}/.+"),
+        method="GET",
+        is_reusable=True,
+    )
 
 
 def test_transcript_group_accepts_transcript_ids():
@@ -144,6 +181,34 @@ def test_get_by_ids(httpx_mock: HTTPXMock):
 
         assert transcript.error is None
     assert len(transcript_ids) == 0
+
+
+def test_get_by_ids_preserves_input_order(httpx_mock: HTTPXMock):
+    transcript_ids = [f"transcript-{index}" for index in range(12)]
+    # The first id is the slowest, so the server answers in reverse order.
+    delays = [
+        (len(transcript_ids) - index) * 0.003 for index in range(len(transcript_ids))
+    ]
+
+    _mock_completed_transcripts(httpx_mock, transcript_ids, delays)
+
+    transcript_group = aai.TranscriptGroup.get_by_ids(transcript_ids)
+
+    assert [transcript.id for transcript in transcript_group] == transcript_ids
+
+
+def test_wait_for_completion_preserves_input_order(httpx_mock: HTTPXMock):
+    transcript_ids = [f"transcript-{index}" for index in range(12)]
+    delays = [
+        (len(transcript_ids) - index) * 0.003 for index in range(len(transcript_ids))
+    ]
+
+    _mock_completed_transcripts(httpx_mock, transcript_ids, delays)
+
+    transcript_group = aai.TranscriptGroup(transcript_ids=transcript_ids)
+    transcript_group.wait_for_completion()
+
+    assert [transcript.id for transcript in transcript_group] == transcript_ids
 
 
 def test_get_by_id_async(httpx_mock: HTTPXMock):
